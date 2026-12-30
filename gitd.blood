@@ -15,6 +15,8 @@ pub struct Worker {
     id: str, repo: str, branch: str, base_oid: str, task: str, parent: str, created: i64, last_saved: str,
     /// saved (nobody works there), running, orphan or closing
     state: str,
+    /// The worker's process: its command, or gitd itself during a setup.
+    pid: u64, pid_start: u64,
     /// The process below the worker's command that keeps it from being closed: the agent, or a setup.
     agent: u64, agent_start: u64,
 }

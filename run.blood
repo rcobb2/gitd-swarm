@@ -283,7 +283,13 @@ fn closing_of(s: Swarm, t: Task, worker: str, cut_off: bool) -> swarm.gitd.Close
     // Its worker could not close while the orphaned agent was still at work.
     if cut_off && !worker.is_empty() { end_orphan(s.dir, t)? }
     if told is .Some(r) && r.close.removed { return r.close.clone() }
-    let id = if told is .Some(r) && worker.is_empty() { r.worker.clone() } else { worker.clone() }
+    // The setup failed and left what closing does not throw away. No attempt will name that worker.
+    if told is .Some(r) && worker.is_empty() {
+        let closed = s.g.close(r.worker)
+        if !closed.removed { closed.reason = "its checkout was kept, see to it and then run `gitd worker close ${r.worker}`: ${closed.reason}" }
+        return closed
+    }
+    let id = worker.clone()
     // Everything of the attempt has ended by now, so what stood in the way before may be gone.
     if id.is_empty() { swarm.gitd.Closed { removed: true } } else { s.g.close(id) }
 }
@@ -297,7 +303,12 @@ fn close_strays(s: Swarm, t: Task)
     for rec in found ?? [] {
         let from_us = if t.worker.is_empty() { rec.task == worker_task(t) } else { rec.parent == t.worker }
         if rec.repo == s.plan.repo && from_us && rec.last_saved.is_empty() && rec.created >= t.started {
-            if same(rec.agent, rec.agent_start) { end_group(Agent { pid: rec.agent, start: rec.agent_start }) }
+            // Others may work on a task of the same text. Only a setup of this attempt's own runner
+            // is ended; a runner's record names the runner itself for as long as there is no agent.
+            if rec.state == "running" {
+                if rec.pid != t.runner || rec.pid_start != t.runner_start || !same(rec.agent, rec.agent_start) { continue }
+                end_group(Agent { pid: rec.agent, start: rec.agent_start })
+            }
             let _ = s.g.close(rec.id)
         }
     }
@@ -352,7 +363,7 @@ fn finish(mut s: Swarm, i: u64)
                 t.error = "the attempt was cut off (it was killed or the machine went down)"
                 interrupted(mut s, mut t)
             } else {
-                not_started(mut s, mut t, why)
+                not_started(mut s, mut t, if closed.removed { why } else { "$why; ${closed.reason}" })
             }
         },
     }

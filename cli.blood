@@ -180,7 +180,7 @@ fn render(r: Report, all: bool) -> str {
     if !r.note.is_empty() { out.push("${swarm.words.printable(r.note)}\n") }
     let quiet: u64 = 0
     for t in r.tasks {
-        if !all && (t.state == "done" || t.state == "queued") {
+        if !all && (t.state == "done" || (t.state == "queued" && t.error.is_empty())) {
             quiet += 1
             continue
         }

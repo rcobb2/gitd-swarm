@@ -874,6 +874,37 @@ def setups(w):
     s.clean()
 
 
+def same_text(w):
+    """Giving up an attempt during its setup leaves others alone that work on a task of the same text."""
+    config, slow = (w.root / "config").read_text(), w.tmp / "slow"
+    busy = Swarm(w, "busy", ["z long"])
+    try:
+        (w.root / "config").write_text(config + f"setup.proj = mkdir {slow} || exit 0; sleep 60\n")
+        again = Swarm(w, "again", ["z long"])
+        q = again.start()
+        until("the setup", slow.exists)
+        time.sleep(1.1)
+        p = busy.start("--retries", "0")
+        until("the agent", lambda: busy.live())
+        again.cmd("stop", again.name, "--now")
+        assert q.wait(60) == 130 and busy.live(), again.out()
+        assert p.wait(60) == 0 and busy.states() == {"done": 1}, busy.out()
+        # A failed setup that left a repository of its own: what is kept is named.
+        (w.root / "config").write_text(config + "setup.proj = git init -q dep; git -C dep commit -q --allow-empty -m x; exit 1\n")
+        kept = Swarm(w, "kept", ["k work"])
+        q = kept.start()
+        until("the notice", lambda: "its checkout was kept" in kept.out())
+        kept.cmd("stop", kept.name)
+        q.wait(60)
+        assert "gitd worker close " in kept.cmd("status", kept.name).stdout, kept.out()
+        for r in json.loads(w.gitd("--root", w.root, "worker", "ps", "--json").stdout):
+            shutil.rmtree(w.root / "work" / "proj" / r["id"] / "dep")
+            w.gitd("--root", w.root, "worker", "close", r["id"])
+    finally:
+        (w.root / "config").write_text(config)
+    busy.clean()
+
+
 def upgraded(w):
     """The program is replaced while an agent works, and an unreadable record of another repository lies about."""
     old, bad = w.swarm, w.root / "work" / "elsewhere"
@@ -897,7 +928,7 @@ def upgraded(w):
 
 
 CASES = [hundred, failures, checks, closing, pausing, adoption, late_shell, self_kill, lists, not_starting, retrying, last_words,
-         runner_killed, strays, unfinished, deaf_child, half_merged, crashes, ctrl_c, stop_command, low_disk, full_disk, output, setups, upgraded]
+         runner_killed, strays, unfinished, deaf_child, half_merged, crashes, ctrl_c, stop_command, low_disk, full_disk, output, setups, same_text, upgraded]
 
 
 def main():
