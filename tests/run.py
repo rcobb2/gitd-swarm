@@ -853,10 +853,51 @@ def setups(w):
     s.steps("b", 2)
     assert "no registry" in s.cmd("log", s.name, "1", "--attempt", "1").stdout
     s.clean()
+    # Stopped, or its runner killed, while the setup runs: it is ended, and nothing stays behind.
+    s, mark = Swarm(w, "slowsetup", ["a work"]), w.tmp / "slow-setup"
+    (w.root / "config").write_text(config + f"setup.proj = [ -e {mark}.off ] || {{ echo $$ > {mark}; sleep 60; }}\n")
+    try:
+        p, began = s.start(), time.time()
+        until("the setup", lambda: mark.exists() and mark.read_text())
+        s.cmd("stop", s.name, "--now")
+        assert p.wait(30) == 130 and s.states() == {"queued": 1} and not s.starts() and not alive(int(mark.read_text())), s.out()
+        s.clean()
+        mark.unlink()
+        p = s.start()
+        until("the setup", lambda: mark.exists() and mark.read_text())
+        setup = int(mark.read_text())
+        pathlib.Path(f"{mark}.off").touch()
+        os.kill(s.runner(1), signal.SIGKILL)
+        assert p.wait(50) == 0 and s.states() == {"done": 1} and not alive(setup), s.out()
+    finally:
+        (w.root / "config").write_text(config)
+    s.clean()
+
+
+def upgraded(w):
+    """The program is replaced while an agent works, and an unreadable record of another repository lies about."""
+    old, bad = w.swarm, w.root / "work" / "elsewhere"
+    new = w.tmp / "gitd-swarm-installed"
+    shutil.copy(old, new)
+    (bad / "store.git").mkdir(parents=True)
+    (bad / "x-y-1.json").write_text("")
+    try:
+        w.swarm = str(new)
+        s = Swarm(w, "upgraded", ["u long"])
+        p = s.start("--check", "true", "--retries", "0")
+        until("the agent", lambda: s.live())
+        shutil.copy(old, f"{new}.next")
+        os.replace(f"{new}.next", new)
+        assert p.wait(60) == 0, s.out()
+        assert s.states() == {"done": 1}
+    finally:
+        w.swarm = old
+        shutil.rmtree(bad)
+    s.clean()
 
 
 CASES = [hundred, failures, checks, closing, pausing, adoption, late_shell, self_kill, lists, not_starting, retrying, last_words,
-         runner_killed, strays, unfinished, deaf_child, half_merged, crashes, ctrl_c, stop_command, low_disk, full_disk, output, setups]
+         runner_killed, strays, unfinished, deaf_child, half_merged, crashes, ctrl_c, stop_command, low_disk, full_disk, output, setups, upgraded]
 
 
 def main():

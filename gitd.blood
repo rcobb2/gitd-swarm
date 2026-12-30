@@ -1,7 +1,8 @@
 // Everything this program asks of gitd, through commands and JSON that are open to any other.
 namespace swarm.gitd
 
-/// A close uploads, which can take a while.
+/// These upload, or wait for a save that does.
+const SLOW: [str; 3] = ["close", "hold", "result"]
 const LIMIT_NS: u64 = 3_600_000_000_000
 const ASK_NS: u64 = 60_000_000_000
 
@@ -14,6 +15,8 @@ pub struct Worker {
     id: str, repo: str, branch: str, base_oid: str, task: str, parent: str, created: i64, last_saved: str,
     /// saved (nobody works there), running, orphan or closing
     state: str,
+    /// The process below the worker's command that keeps it from being closed: the agent, or a setup.
+    agent: u64, agent_start: u64,
 }
 
 @derive(std.Json)
@@ -36,7 +39,7 @@ pub fn here(root: str) -> Gitd needs { std.sys.Env, std.sys.Fs } fails { std.sys
 fn Gitd.call(g: Gitd, words: Vec<str>) -> swarm.system.Ran needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let args: Vec<str> = ["--root", g.root.clone()]
     for w in words { args.push(w.clone()) }
-    swarm.system.run(g.program, args, [], if words.contains("close") { LIMIT_NS } else { ASK_NS })?
+    swarm.system.run(g.program, args, [], if SLOW.any({ w => words.contains(w) }) { LIMIT_NS } else { ASK_NS })?
 }
 
 /// What gitd said last, which is why it failed.
@@ -64,14 +67,18 @@ pub fn Gitd.url(g: Gitd, repo: str) -> str needs { std.sys.Env, std.sys.Process 
 }
 
 pub fn Gitd.workers(g: Gitd) -> Vec<Worker> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, swarm.Error } {
-    let ran = g.call(["worker", "ps", "--json"])?
+    g.list(["worker", "ps", "--json"])?
+}
+
+fn Gitd.list(g: Gitd, words: Vec<str>) -> Vec<Worker> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, swarm.Error } {
+    let ran = g.call(words)?
     if ran.code != 0 { fail failure("worker ps", ran) }
     try { std.json.decode<Vec<Worker>>(ran.out)? } catch { _ => fail refused("cannot read what `gitd worker ps --json` says") }
 }
 
 pub fn Gitd.find(g: Gitd, id: str) -> Option<Worker> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, swarm.Error } {
-    for w in g.workers()? { if w.id == id { return .Some(w.clone()) } }
-    .None
+    let found = g.list(["worker", "ps", id.clone(), "--json"])?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
 }
 
 pub fn Gitd.dir(g: Gitd, id: str) -> str needs { std.sys.Env, std.sys.Process } {

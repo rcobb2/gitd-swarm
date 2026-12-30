@@ -19,7 +19,8 @@ shift 2
 exec "$@"
 "#
 
-pub struct Attempt { dir: str, number: u64, attempt: u64, timeout: u64, check: str }
+/// `program` is our own path as it was at the start: the file may be replaced while the agent works.
+pub struct Attempt { program: str, dir: str, number: u64, attempt: u64, timeout: u64, check: str }
 
 // ---------------------------------------------------------------------------
 // Output
@@ -151,7 +152,7 @@ fn run_one(at: Attempt, kind: str, argv: Vec<str>, env: Vec<str>, watcher: std.s
     fails { std.sys.IoError }
 {
     let cmd = std.sys.command("sh")
-    for a in ["-c", LAUNCH, "swarm-$kind", std.sys.Process.self_path()?, attempt_path(at.dir, at.number, at.attempt, kind)] {
+    for a in ["-c", LAUNCH, "swarm-$kind", at.program.clone(), attempt_path(at.dir, at.number, at.attempt, kind)] {
         std.sys.arg(mut cmd, a)
     }
     for a in argv { std.sys.arg(mut cmd, a) }

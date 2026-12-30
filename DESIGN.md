@@ -44,6 +44,7 @@ first, the order is always: the agent ends, its work is saved, the checkout goes
 - Supervisor killed: attempts go on to the end by themselves, limits and closing included. The next run waits for
   those alive and reads the files of those that ended. `stop --now` works without a supervisor, as exec looks for the file.
 - Runner killed: the agent goes on; the supervisor closes the worker afterwards.
+- Runner killed while a setup command still runs, before there is an agent: the setup is ended, the checkout closed.
 - Exec killed: nobody can learn the agent's exit status, so the supervisor ends the agent, saves, closes and resumes.
   With no supervisor either, the agent runs until the next `run`. A group is only signalled if its leader is there with
   the start time and boot noted for it; then all of it is ended, also what ignores SIGTERM. Children of an agent that
@@ -55,6 +56,9 @@ first, the order is always: the agent ends, its work is saved, the checkout goes
 - Could not be started (keeper away, a lock, a failed `setup.<repo>`): waited for, doubling from `--wait` or 2 s, at no cost to the task. After
   seven tries in a row the task is given up.
 - Ctrl-C and SIGTERM: the first starts nothing new, the second also ends the agents. SIGHUP is ignored.
+
+A second Ctrl-C or `stop --now` also ends setups that still run; `stop --now` without a supervisor lets them finish, and
+then no agent starts.
 
 **Pause.** Three different tasks in a row failing within 10 seconds, or not starting at all, are taken for a broken
 setup. They get their retries back, and one task at a time is tried after `--wait`, doubling. An agent that outlives

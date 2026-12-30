@@ -296,7 +296,7 @@ fn exec(root: str, words: Vec<str>) -> u8
     let .Some(worker) = std.sys.Env.var("GITD_WORKER") else { return 2 }
     if w.args.len() != 3 || w.run.is_empty() { return 2 }
     swarm.tasks.exec(swarm.gitd.here(root)?, worker, swarm.tasks.Attempt {
-        dir: existing(root, w.args[0])?, number: digits(w.args[1]) ?? 0, attempt: digits(w.args[2]) ?? 0,
+        program: std.sys.Process.self_path()?, dir: existing(root, w.args[0])?, number: digits(w.args[1]) ?? 0, attempt: digits(w.args[2]) ?? 0,
         timeout: digits(w.value("--timeout")) ?? 0, check: w.value("--check"),
     }, w.run)?
 }

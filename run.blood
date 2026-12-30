@@ -245,6 +245,17 @@ fn group_left(a: Agent) -> bool needs { std.sys.Fs, std.sys.Process } {
     (leader == 0 || leader == a.start) && signal_group(a.pid, "0")
 }
 
+/// Ends the group that `a` leads.
+fn end_group(a: Agent) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    for signal in ["TERM", "KILL"] {
+        let _ = signal_group(a.pid, signal)
+        for _ in 0..20 {
+            if !group_left(a) { return }
+            std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
+        }
+    }
+}
+
 // An agent, or a check, whose exec was killed: nobody is left to read its exit status, so it is
 // ended, and what it did is saved and resumed. A shell that has yet to become the agent finds its
 // file taken and does not.
@@ -259,14 +270,7 @@ fn end_orphan(dir: str, t: Task) needs { std.sys.Clock, std.sys.Fs, std.sys.Proc
         // leader, as the id is not given out again while any member lives: a child that ignores
         // TERM must not go on writing next to the following attempt.
         if !same(a.pid, a.start) { continue }
-        for signal in ["TERM", "KILL"] {
-            let _ = signal_group(a.pid, signal)
-            for _ in 0..20 {
-                if !group_left(a) { break }
-                std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
-            }
-            if !group_left(a) { break }
-        }
+        end_group(a)
         if same(a.pid, a.start) { fail std.sys.io(.TimedOut, "ending the agent of task ${t.number}") }
     }
 }
@@ -285,14 +289,15 @@ fn closing_of(s: Swarm, t: Task, worker: str, cut_off: bool) -> swarm.gitd.Close
 }
 
 // A runner killed between creating its worker and running the command leaves a checkout that no
-// claim names. Nothing was done in it.
+// claim names. Nothing was done in it, except by a setup that may still run.
 fn close_strays(s: Swarm, t: Task)
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     let found: Option<Vec<swarm.gitd.Worker>> = try s.g.workers()
     for rec in found ?? [] {
         let from_us = if t.worker.is_empty() { rec.task == worker_task(t) } else { rec.parent == t.worker }
-        if rec.repo == s.plan.repo && from_us && rec.state != "running" && rec.last_saved.is_empty() && rec.created >= t.started {
+        if rec.repo == s.plan.repo && from_us && rec.last_saved.is_empty() && rec.created >= t.started {
+            if same(rec.agent, rec.agent_start) { end_group(Agent { pid: rec.agent, start: rec.agent_start }) }
             let _ = s.g.close(rec.id)
         }
     }
@@ -340,7 +345,10 @@ fn finish(mut s: Swarm, i: u64)
         },
         .None => {
             let why = if worker.is_empty() { swarm.gitd.complaint(log_tail(s.dir, t)) } else { "" }
-            if why.is_empty() {
+            if worker.is_empty() && s.stopping > 1 {
+                t.state = "queued"
+                say("stopped ${t.number}: ${title(t)}")
+            } else if why.is_empty() {
                 t.error = "the attempt was cut off (it was killed or the machine went down)"
                 interrupted(mut s, mut t)
             } else {
@@ -530,7 +538,7 @@ fn check_probe(mut s: Swarm) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } 
 
 // ---- Stopping and the loop ----
 
-fn stop_more(mut s: Swarm, level: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+fn stop_more(mut s: Swarm, level: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if level <= s.stopping { return }
     s.stopping = level
     let running = count(s.tasks, "running")
@@ -540,11 +548,16 @@ fn stop_more(mut s: Swarm, level: u64) needs { std.sys.Fs, std.sys.Stdio } fails
         // Every attempt looks for this file itself, with or without us.
         std.sys.Fs.write_atomic(stop_path(s.dir, true), std.bytes.of_str("").view_of())?
         note(mut s, "stopping: ending $running agents and saving their work")
+        // One without a claim is still being set up, and nothing there looks for the file.
+        for t in s.tasks {
+            if t.state != "running" || !same(t.runner, t.runner_start) || read_claim(s.dir, t.number, t.attempt)?.is_some() { continue }
+            let _ = try std.sys.Process.kill(t.runner, 15)
+        }
     }
 }
 
 fn look_for_stop(mut s: Swarm, watcher: std.sys.SignalWatcher)
-    needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
 {
     while std.sys.Signals.try_recv(watcher)? is .Some(sig) {
         // Losing the terminal is no reason to stop what is meant to run unattended.
