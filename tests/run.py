@@ -887,8 +887,8 @@ def same_text(w):
         p = busy.start("--retries", "0")
         until("the agent", lambda: busy.live())
         again.cmd("stop", again.name, "--now")
-        assert q.wait(60) == 130 and busy.live(), again.out()
-        assert p.wait(60) == 0 and busy.states() == {"done": 1}, busy.out()
+        assert q.wait(60) == 130, again.out()
+        assert p.wait(60) == 0 and busy.states() == {"done": 1} and len(busy.starts()) == 1, busy.out()
         # A failed setup that left a repository of its own: what is kept is named.
         (w.root / "config").write_text(config + "setup.proj = git init -q dep; git -C dep commit -q --allow-empty -m x; exit 1\n")
         kept = Swarm(w, "kept", ["k work"])
