@@ -1,0 +1,112 @@
+// Everything this program asks of gitd, through commands and JSON that are open to any other.
+namespace swarm.gitd
+
+/// A close uploads, which can take a while.
+const LIMIT_NS: u64 = 3_600_000_000_000
+const ASK_NS: u64 = 60_000_000_000
+
+/// Which gitd, and its directory.
+pub struct Gitd { program: str, root: str }
+
+/// A line of `gitd worker ps --json`; it has more fields than these.
+@derive(std.Json)
+pub struct Worker {
+    id: str, repo: str, branch: str, base_oid: str, task: str, parent: str, created: i64, last_saved: str,
+    /// saved (nobody works there), running, orphan or closing
+    state: str,
+}
+
+@derive(std.Json)
+pub struct Closed { removed: bool, reason: str = "", keeper: str = "" }
+
+/// What `gitd worker start|resume|run --json -- cmd` prints when it is over.
+@derive(std.Json)
+pub struct RunResult { worker: str, status: u64, close: Closed }
+
+@derive(std.Json)
+struct Place { dir: str }
+
+fn refused(msg: str) -> swarm.Error { swarm.Error.Refused { msg: msg.clone() } }
+
+/// The gitd that started us, else the one on PATH.
+pub fn here(root: str) -> Gitd needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    Gitd { program: std.sys.Env.var("GITD_PROGRAM") ?? "gitd", root: swarm.words.absolute(root)? }
+}
+
+fn Gitd.call(g: Gitd, words: Vec<str>) -> swarm.system.Ran needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["--root", g.root.clone()]
+    for w in words { args.push(w.clone()) }
+    swarm.system.run(g.program, args, [], if words.contains("close") { LIMIT_NS } else { ASK_NS })?
+}
+
+/// What gitd said last, which is why it failed.
+pub fn complaint(text: str) -> str {
+    let said = ""
+    for line in text.lines() {
+        for from in ["gitd: ", "gitd-swarm: "] { if line.starts_with(from) { said = line[from.len()..line.len()].clone() } }
+    }
+    said
+}
+
+fn failure(what: str, ran: swarm.system.Ran) -> swarm.Error {
+    let said = complaint(ran.err)
+    refused(if said.is_empty() { "`gitd $what` ended with status ${ran.code}" } else { said })
+}
+
+/// The address of a repository on its keeper.
+pub fn Gitd.url(g: Gitd, repo: str) -> str needs { std.sys.Env, std.sys.Process } fails { swarm.Error } {
+    let ran = g.call(["url", repo.clone()]) catch {
+        _ => fail refused("cannot run `${g.program}`: put gitd on your PATH (https://github.com/rcobb2/gitd)"),
+    }
+    if ran.code == 2 { fail refused("this gitd is too old: it has no `gitd url`") }
+    if ran.code != 0 { fail failure("url", ran) }
+    ran.out.trim()
+}
+
+pub fn Gitd.workers(g: Gitd) -> Vec<Worker> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, swarm.Error } {
+    let ran = g.call(["worker", "ps", "--json"])?
+    if ran.code != 0 { fail failure("worker ps", ran) }
+    try { std.json.decode<Vec<Worker>>(ran.out)? } catch { _ => fail refused("cannot read what `gitd worker ps --json` says") }
+}
+
+pub fn Gitd.find(g: Gitd, id: str) -> Option<Worker> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, swarm.Error } {
+    for w in g.workers()? { if w.id == id { return .Some(w.clone()) } }
+    .None
+}
+
+pub fn Gitd.dir(g: Gitd, id: str) -> str needs { std.sys.Env, std.sys.Process } {
+    let ran: Option<swarm.system.Ran> = try g.call(["worker", "path", id.clone(), "--json"])
+    let place: Option<Place> = try std.json.decode<Place>(if ran is .Some(r) { r.out.clone() } else { "" })
+    if place is .Some(p) { p.dir.clone() } else { "" }
+}
+
+/// Saves and closes a worker in which nothing runs any more, so a lock in it is one that a killed
+/// git left.
+pub fn Gitd.close(g: Gitd, id: str) -> Closed needs { std.sys.Env, std.sys.Process } {
+    try {
+        let ran = g.call(["worker", "close", id.clone(), "--drop-lock", "--json"])?
+        let told: Option<Closed> = try std.json.decode<Closed>(ran.out)
+        if told is .Some(c) { return c.clone() }
+        // Its own runner, or a person, was faster.
+        if g.find(id)?.is_none() { return Closed { removed: true } }
+        fail failure("worker close", ran)
+    } catch {
+        std.sys.IoError { kind, path } => Closed { removed: false, reason: "${std.sys.io(kind, path)}" },
+        e => Closed { removed: false, reason: e.message() },
+    }
+}
+
+/// Keeps the worker from being closed while the process runs. Fails when it is closed already.
+pub fn Gitd.hold(g: Gitd, id: str, pid: u64) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, swarm.Error } {
+    let ran = g.call(["worker", "hold", id.clone(), "--pid", "$pid"])?
+    if ran.code != 0 { fail failure("worker hold", ran) }
+}
+
+/// Records what the check said about a commit. Run in the worker's checkout.
+pub fn Gitd.record(g: Gitd, repo: str, commit: str, passed: bool, check: str)
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, swarm.Error }
+{
+    let status = if passed { "pass" } else { "fail" }
+    let ran = g.call(["result", "add", commit.clone(), "--name", "check", "--status", status, "--note", check.clone(), "--repo", repo.clone()])?
+    if ran.code != 0 { fail failure("result add", ran) }
+}

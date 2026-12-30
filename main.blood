@@ -1,0 +1,52 @@
+// `gitd-swarm`, also reached as `gitd swarm`: keeps a number of agents working through a list of
+// tasks, each in a gitd worker of its own. It knows gitd only by its public commands (gitd.blood).
+namespace swarm
+
+@derive(Show, Eq)
+pub enum Error {
+    Refused { msg: str },
+    Corrupt { msg: str },
+    NotFound { msg: str },
+    Conflict { msg: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Refused { msg } | .Corrupt { msg } | .NotFound { msg } | .Conflict { msg } => msg.clone(),
+    }
+}
+
+priv struct Args { root: str, words: Vec<str> }
+
+priv fn parse_args() -> Option<Args> needs { std.sys.Env } {
+    let root = std.sys.Env.var("GITD_ROOT") ?? "${std.sys.Env.var("HOME") ?? "."}/.gitd"
+    let words: Vec<str> = []
+    let argv = std.os.args()
+    let i: u64 = 0
+    // Everything after `--` belongs to the agent's command.
+    let ours = true
+    while i < argv.len() {
+        if argv[i] == "--" { ours = false }
+        if ours && argv[i] == "--root" {
+            if i + 1 >= argv.len() { return .None }
+            root = argv[i + 1].clone()
+            i += 1
+        } else { words.push(argv[i].clone()) }
+        i += 1
+    }
+    .Some(Args { root, words })
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        if !std.os.linux() {
+            std.sys.Stdio.eprintln("gitd-swarm: only Linux is supported")
+            return 1
+        }
+        let .Some(a) = parse_args() else {
+            std.sys.Stdio.eprintln("gitd-swarm: --root needs a directory")
+            return 2
+        }
+        swarm.cli.command(a.root, a.words)
+    }
+}

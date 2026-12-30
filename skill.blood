@@ -1,0 +1,15 @@
+// `gitd swarm skill`: what an agent started by a swarm needs to know.
+namespace swarm.skill
+
+pub const TEXT: str = r##"# Working in a swarm
+
+If `GITD_ATTEMPT` is set, `gitd swarm` started you on one task of a list, with others working on the rest.
+
+- The task is in `GITD_TASK`. Nobody answers questions: decide, and write open points in the commit message.
+- Commit your work on the branch you are on. Exit 0 only if the task is done; any other status means try again.
+- When `GITD_ATTEMPT` is over 1 the checkout holds what the last attempt left: uncommitted files too, or a
+  merge or rebase half done.
+  `GITD_LAST_ERROR` says why it ended. Read `git status` and `git log` first and go on from there.
+- Leave nothing running: whatever you started is ended with you.
+- Do not merge, land, publish or start another swarm. A person reviews the branch.
+"##

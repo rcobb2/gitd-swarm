@@ -1,0 +1,728 @@
+// The supervisor of a swarm: decides what runs next and what an attempt that ended comes to.
+namespace swarm.tasks
+
+const TICK_NS: i64 = 200_000_000
+/// An attempt that fails sooner than this says more about the setup than about the task.
+const QUICK_SECS: i64 = 10
+const QUICK_TASKS: u64 = 3
+/// Attempts to get out of a pause before giving up.
+const MAX_PROBES: u64 = 6
+const MAX_WAIT_SECS: u64 = 1800
+/// How often an attempt may be cut off by a crash or a reboot before that counts as a failure.
+const MAX_LOST: u64 = 5
+const CLOSE_TRIES: u64 = 5
+/// How often in a row a task may be impossible to start: at least two minutes in all.
+const MAX_STARTS: u64 = 7
+/// Seconds before the first new try when it could not be started, if `--wait` is less.
+const START_WAIT: u64 = 2
+const DISK_EVERY_NS: u64 = 5_000_000_000
+const LOG_TAIL: u64 = 2000
+/// The longest task gitd keeps with a worker.
+const MAX_LABEL: u64 = 4096
+const REMOTE_NS: u64 = 60_000_000_000
+
+struct Kid { child: std.sys.IoChild }
+
+struct Swarm {
+    g: swarm.gitd.Gitd,
+    dir: str,
+    program: str,
+    plan: Plan,
+    info: Info,
+    tasks: Vec<Task>,
+    /// 0 runs, 1 starts nothing new, 2 ends the agents too.
+    stopping: u64 = 0,
+    /// Tasks of the quick failures since the last sign that agents work.
+    streak: Vec<u64> = [],
+    paused: bool = false,
+    paused_at: i64 = 0,
+    probes: u64 = 0,
+    probe_at: u64 = 0,
+    gave_up: bool = false,
+    disk_low: bool = false,
+    disk_at: u64 = 0,
+    /// Tasks (by position) whose last change is not on disk yet.
+    unsaved: Vec<u64> = [],
+}
+
+// Without a terminal to write to the swarm goes on.
+fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$text\n").view_of())
+}
+
+fn note(mut s: Swarm, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.info.note == text { return }
+    s.info.note = text.clone()
+    if !text.is_empty() { say(text) }
+    // Only for `status` to show.
+    let _ = try write_json("${s.dir}/swarm.json", std.json.encode(s.info))
+}
+
+fn store(mut s: Swarm, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.unsaved.contains(i) { s.unsaved.push(i) }
+    write_json(task_path(s.dir, s.tasks[i].number), std.json.encode(s.tasks[i]))?
+    s.unsaved.retain({ n => n != i })
+}
+
+fn backoff(first: u64, before: u64) -> u64 {
+    let secs = first
+    for _ in 0..std.num.min<u64>(before, 16) { secs = std.num.min(secs * 2, MAX_WAIT_SECS) }
+    secs
+}
+
+fn count(tasks: Vec<Task>, state: str) -> u64 {
+    let n: u64 = 0
+    for t in tasks { if t.state == state && (t.listed || state == "running") { n += 1 } }
+    n
+}
+
+// ---- Starting ----
+
+/// How the next attempt gets its checkout. One that could not be closed is still here and holds
+/// more than any snapshot, a half-resolved conflict say, so the work goes on in it.
+fn verb(s: Swarm, t: Task) -> str needs { std.sys.Env, std.sys.Process } {
+    if t.worker.is_empty() { return "start" }
+    let found: Option<Option<swarm.gitd.Worker>> = try s.g.find(t.worker)
+    let rec = found ?? .None
+    if rec is .Some(r) && r.state != "closing" { "run" } else { "resume" }
+}
+
+fn runner_argv(s: Swarm, t: Task, verb: str) -> Vec<str> {
+    let argv: Vec<str> = ["worker", verb.clone()]
+    if verb != "run" { argv.push(s.plan.repo.clone()) }
+    if verb == "start" {
+        argv.push("--task")
+        argv.push(worker_task(t))
+    } else {
+        argv.push(t.worker.clone())
+    }
+    for name in s.plan.secrets { for a in ["--secret", name.clone()] { argv.push(a.clone()) } }
+    for a in [
+        "--json", "--root", s.g.root.clone(), "--", s.program.clone(), "exec", s.info.name.clone(),
+        "${t.number}", "${t.attempt}", "--timeout", "${s.plan.timeout}", "--root", s.g.root.clone(),
+    ] { argv.push(a.clone()) }
+    if !s.plan.check.is_empty() {
+        argv.push("--check")
+        argv.push(s.plan.check.clone())
+    }
+    argv.push("--")
+    for a in s.plan.argv { argv.push(a.clone()) }
+    argv
+}
+
+// What the worker's record shows. Never one of our own flags, whatever the task says.
+fn worker_task(t: Task) -> str {
+    let text = swarm.words.clip(t.text, MAX_LABEL - 8)
+    if text.starts_with("-") { "task: $text" } else { text }
+}
+
+fn launch(mut s: Swarm, i: u64, mut kids: std.Vec<Kid>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let before = s.tasks[i].clone()
+    let t = before.clone()
+    t.attempt += 1
+    t.state = "running"
+    t.started = swarm.system.now_secs()
+    t.runner = 0
+    t.runner_start = 0
+    // On disk before anything runs: a crash right here leaves an attempt to look into, never an
+    // agent nobody knows of.
+    write_json(task_path(s.dir, t.number), std.json.encode(t))?
+    s.tasks[i] = t.clone()
+    let how = verb(s, t)
+    let cmd = std.sys.command(s.g.program)
+    for a in runner_argv(s, t, how) { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(swarm.system.environment(["GITD_PROGRAM=${s.g.program}"]))
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: attempt_path(s.dir, t.number, t.attempt, "result") },
+        stderr: .File { path: log_path(s.dir, t.number, t.attempt), append: true },
+        // Its own session: neither a Ctrl-C nor the end of this terminal is meant for it.
+        own_group: true, reset_sigpipe: true, detached: true,
+    })
+    match move spawned {
+        .Err(e) => {
+            s.tasks[i] = before
+            store(mut s, i)?
+            fail e
+        },
+        .Ok(child) => {
+            t.runner = child.pid().to_u64()
+            t.runner_start = swarm.system.process_start(t.runner)
+            kids.push(Kid { child: move child })
+            s.tasks[i] = t.clone()
+            say("${if how == "start" { how } else { "resume" }} ${t.number} (attempt ${t.attempt}): ${title(t)}")
+            store(mut s, i)?
+        },
+    }
+}
+
+/// Bytes free where the checkouts are; `.None` when `df` does not say.
+pub fn free_bytes(dir: str) -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("df")
+    for a in ["-Pk", dir.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000
+    let ran: Option<std.sys.BytesOutput> = try std.sys.run_bytes(cmd, 0)
+    let .Some(done) = ran else { return .None }
+    parse_df(std.sys.decode_utf8_lossy(done.stdout))
+}
+
+// `filesystem blocks used available capacity% mount`, where the first may contain spaces.
+pub fn parse_df(text: str) -> Option<u64> {
+    let lines = text.lines()
+    if lines.len() < 2 { return .None }
+    let words: Vec<str> = []
+    for w in lines[1].split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    for i in 1..words.len() {
+        if !words[i].ends_with("%") { continue }
+        let kib: Option<u64> = try std.num.parse_u64(words[i - 1])
+        return if kib is .Some(n) { .Some(n * 1024) } else { .None }
+    }
+    .None
+}
+
+fn disk_ok(mut s: Swarm) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    if s.disk_at != 0 && now - s.disk_at < DISK_EVERY_NS { return !s.disk_low }
+    s.disk_at = now
+    let free = free_bytes(s.g.root)
+    s.disk_low = free is .Some(n) && n < s.plan.min_free
+    if s.disk_low {
+        note(mut s, "low disk space: ${(free ?? 0) / 1_048_576} MiB free at ${s.g.root}, ${s.plan.min_free / 1_048_576} MiB wanted; starting nothing new until there is more")
+    } else if s.info.note.starts_with("low disk space") {
+        note(mut s, "")
+        say("disk space is back")
+    }
+    !s.disk_low
+}
+
+fn ready(s: Swarm) -> Vec<u64> needs { std.sys.Clock } {
+    let now = swarm.system.now_secs()
+    let out: Vec<u64> = []
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i]
+        if t.listed && t.state == "queued" && t.not_before <= now { out.push(i) }
+    }
+    out
+}
+
+fn start_more(mut s: Swarm, mut kids: std.Vec<Kid>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError }
+{
+    if s.stopping > 0 || s.gave_up { return }
+    let running = count(s.tasks, "running")
+    let waiting = ready(s)
+    if waiting.is_empty() || running >= s.plan.agents { return }
+    if s.paused {
+        // One at a time, and rather one that has not just failed.
+        if running > 0 || std.sys.Clock.now() < s.probe_at || !disk_ok(mut s) { return }
+        let pick = for i in waiting { if !s.streak.contains(s.tasks[i].number) { break i } } else {
+            waiting[s.probes % waiting.len()]
+        }
+        launch(mut s, pick, mut kids)?
+        return
+    }
+    for i in waiting {
+        if running >= s.plan.agents || !disk_ok(mut s) { return }
+        launch(mut s, i, mut kids)?
+        running += 1
+    }
+}
+
+// ---- Finishing ----
+
+/// Whether nothing of the attempt runs any more. The runner may be gone while its command lives.
+fn over(s: Swarm, t: Task) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if same(t.runner, t.runner_start) { return false }
+    if read_claim(s.dir, t.number, t.attempt)? is .Some(c) { return !same(c.pid, c.start) }
+    true
+}
+
+/// Whether the group has members left. Another leader under its id means that it was gone.
+fn group_left(a: Agent) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let leader = swarm.system.process_start(a.pid)
+    (leader == 0 || leader == a.start) && signal_group(a.pid, "0")
+}
+
+// An agent, or a check, whose exec was killed: nobody is left to read its exit status, so it is
+// ended, and what it did is saved and resumed. A shell that has yet to become the agent finds its
+// file taken and does not.
+fn end_orphan(dir: str, t: Task) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for kind in ["agent", "check"] {
+        let path = attempt_path(dir, t.number, t.attempt, kind)
+        if mark(path, 0)? { continue }
+        let noted: Option<Agent> = try std.json.decode<Agent>(text_of(path)?)
+        let .Some(a) = noted else { continue }
+        if a.boot != boot_id().trim() { continue }
+        // Its leader proves that the group is the agent's. From then on it stays so without the
+        // leader, as the id is not given out again while any member lives: a child that ignores
+        // TERM must not go on writing next to the following attempt.
+        if !same(a.pid, a.start) { continue }
+        for signal in ["TERM", "KILL"] {
+            let _ = signal_group(a.pid, signal)
+            for _ in 0..20 {
+                if !group_left(a) { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: TICK_NS })
+            }
+            if !group_left(a) { break }
+        }
+        if same(a.pid, a.start) { fail std.sys.io(.TimedOut, "ending the agent of task ${t.number}") }
+    }
+}
+
+fn closing_of(s: Swarm, t: Task, worker: str, cut_off: bool) -> swarm.gitd.Closed
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let text = text_of(attempt_path(s.dir, t.number, t.attempt, "result"))?
+    let told: Option<swarm.gitd.RunResult> = try std.json.decode<swarm.gitd.RunResult>(text)
+    // Its worker could not close while the orphaned agent was still at work.
+    if cut_off && !worker.is_empty() { end_orphan(s.dir, t)? }
+    if told is .Some(r) && r.close.removed { return r.close.clone() }
+    let id = if told is .Some(r) && worker.is_empty() { r.worker.clone() } else { worker.clone() }
+    // Everything of the attempt has ended by now, so what stood in the way before may be gone.
+    if id.is_empty() { swarm.gitd.Closed { removed: true } } else { s.g.close(id) }
+}
+
+// A runner killed between creating its worker and running the command leaves a checkout that no
+// claim names. Nothing was done in it.
+fn close_strays(s: Swarm, t: Task)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let found: Option<Vec<swarm.gitd.Worker>> = try s.g.workers()
+    for rec in found ?? [] {
+        let from_us = if t.worker.is_empty() { rec.task == worker_task(t) } else { rec.parent == t.worker }
+        if rec.repo == s.plan.repo && from_us && rec.state != "running" && rec.last_saved.is_empty() && rec.created >= t.started {
+            let _ = s.g.close(rec.id)
+        }
+    }
+}
+
+fn log_tail(dir: str, t: Task) -> str needs { std.sys.Fs } {
+    let text = text_of(log_path(dir, t.number, t.attempt)) ?? ""
+    let from = if text.len() > LOG_TAIL { text.floor_char_boundary(text.len() - LOG_TAIL) } else { 0 }
+    text[from..text.len()].clone()
+}
+
+fn finish(mut s: Swarm, i: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let t = s.tasks[i].clone()
+    let claimed = read_claim(s.dir, t.number, t.attempt)?
+    if claimed.is_none() {
+        let mine = Claim { pid: 0, start: 0, worker: "", branch: "", base: "", at: swarm.system.now_secs() }
+        // Lost the race: its command has just come up after all.
+        if !claim(s.dir, t.number, t.attempt, mine)? { return }
+        close_strays(s, t)
+    }
+    let text = text_of(attempt_path(s.dir, t.number, t.attempt, "outcome"))?
+    let outcome: Option<Outcome> = try std.json.decode<Outcome>(text)
+    let worker = if claimed is .Some(c) { c.worker.clone() } else { "" }
+    let closed = closing_of(s, t, worker, outcome.is_none())?
+    if claimed is .Some(c) && !c.worker.is_empty() {
+        t.worker = c.worker.clone()
+        t.branch = c.branch.clone()
+        t.keeper = closed.keeper.clone()
+        if t.base.is_empty() { t.base = c.base.clone() }
+    }
+    t.runner = 0
+    t.runner_start = 0
+    if !worker.is_empty() {
+        t.detail = ""
+        t.unstarted = 0
+        t.start_error = ""
+    }
+    match outcome {
+        .Some(o) => {
+            t.commits = o.commits
+            settle(mut s, mut t, o, closed)
+        },
+        .None => {
+            let why = if worker.is_empty() { swarm.gitd.complaint(log_tail(s.dir, t)) } else { "" }
+            if why.is_empty() {
+                t.error = "the attempt was cut off (it was killed or the machine went down)"
+                interrupted(mut s, mut t)
+            } else {
+                not_started(mut s, mut t, why)
+            }
+        },
+    }
+    s.tasks[i] = t
+    store(mut s, i)?
+}
+
+fn settle(mut s: Swarm, mut t: Task, o: Outcome, closed: swarm.gitd.Closed)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    if o.ended == "ok" {
+        works(mut s)
+        t.error = ""
+        t.checked = s.plan.check.clone()
+        if closed.removed { return done(mut t) }
+        t.state = "closing"
+        t.close_tries = 0
+        return not_closed(s, mut t, closed.reason)
+    }
+    t.error = o.error.clone()
+    if !closed.removed { t.error.push("; its checkout was kept: ${closed.reason}") }
+    if o.ended == "stopped" {
+        t.state = "queued"
+        say("stopped ${t.number}: ${title(t)}")
+        return
+    }
+    if o.ended == "cut" { return interrupted(mut s, mut t) }
+    if o.ended == "check" || o.ended == "exit" || o.ended == "timeout" { t.detail = "The end of its log:\n${log_tail(s.dir, t)}" }
+    failed(mut s, mut t, o.ended != "uncommitted" && o.seconds < QUICK_SECS)
+}
+
+fn done(mut t: Task) needs { std.sys.Stdio } {
+    t.state = "done"
+    let what = if t.commits == 0 { "no commits" } else if t.commits == 1 { "1 commit" } else { "${t.commits} commits" }
+    say("done ${t.number}, $what: ${t.branch}")
+}
+
+fn not_closed(s: Swarm, mut t: Task, reason: str) needs { std.sys.Clock, std.sys.Stdio } {
+    t.close_tries += 1
+    t.error = "the agent finished, but its checkout could not be closed: $reason"
+    if t.close_tries >= CLOSE_TRIES {
+        t.state = "failed"
+        say("failed ${t.number}: ${swarm.words.printable(t.error)}")
+    } else {
+        t.not_before = swarm.system.now_secs() + backoff(s.plan.wait, t.close_tries - 1).to_i64()
+        if t.close_tries == 1 { say("closing ${t.number} again later: ${swarm.words.printable(reason)}") }
+    }
+}
+
+fn close_again(mut s: Swarm, i: u64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let t = s.tasks[i].clone()
+    let closed = s.g.close(t.worker)
+    if closed.removed {
+        t.error = ""
+        t.close_tries = 0
+        if !closed.keeper.is_empty() { t.keeper = closed.keeper.clone() }
+        done(mut t)
+    } else {
+        not_closed(s, mut t, closed.reason)
+    }
+    s.tasks[i] = t
+    store(mut s, i)?
+}
+
+// Not the agent's doing, so it costs the task no retry; but something that kills every attempt
+// must not go on for ever.
+fn interrupted(mut s: Swarm, mut t: Task) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    t.lost += 1
+    if t.lost > MAX_LOST { return failed(mut s, mut t, false) }
+    t.state = "queued"
+    let wait = if t.lost == 1 { 0 } else { backoff(s.plan.wait, t.lost - 2) }
+    t.not_before = swarm.system.now_secs() + wait.to_i64()
+    say("interrupted ${t.number}, again in ${wait}s: ${title(t)}")
+}
+
+// The keeper is away, say. The task has no part in it, so it costs no retry and is only waited for.
+fn not_started(mut s: Swarm, mut t: Task, why: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    t.unstarted += 1
+    t.start_error = "could not start: $why"
+    let error = swarm.words.printable(t.start_error)
+    if t.unstarted >= MAX_STARTS {
+        t.state = "failed"
+        say("giving up on ${t.number} after $MAX_STARTS tries: $error")
+    } else {
+        let wait = backoff(std.num.max(s.plan.wait, START_WAIT), t.unstarted - 1)
+        t.state = "queued"
+        t.not_before = swarm.system.now_secs() + wait.to_i64()
+        say("waiting with ${t.number}, again in ${wait}s: $error")
+    }
+    quick_failure(mut s, mut t, t.start_error.clone())
+}
+
+fn failed(mut s: Swarm, mut t: Task, quick: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    t.failures += 1
+    let error = swarm.words.printable(t.error)
+    if t.failures > s.plan.retries {
+        t.state = "failed"
+        say("failed ${t.number}: $error")
+    } else {
+        let wait = backoff(s.plan.wait, t.failures - 1)
+        t.state = "queued"
+        t.not_before = swarm.system.now_secs() + wait.to_i64()
+        say("retry ${t.number} in ${wait}s: $error")
+    }
+    if quick { quick_failure(mut s, mut t, t.error.clone()) } else { works(mut s) }
+}
+
+// ---- Pausing ----
+
+fn quick_failure(mut s: Swarm, mut t: Task, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    s.streak.push(t.number)
+    let tasks: Set<u64> = Set.new()
+    for n in s.streak { let _ = tasks.insert(n) }
+    if s.paused || tasks.len() >= QUICK_TASKS { pause(mut s, mut t, tasks.len(), swarm.words.printable(error)) }
+}
+
+/// These failures were not about the tasks, so they get their attempts back.
+fn pause(mut s: Swarm, mut current: Task, tasks: u64, error: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    // Before `give_back` forgets that it could not be started.
+    let first = if current.unstarted > 0 { std.num.max(s.plan.wait, START_WAIT) } else { s.plan.wait }
+    for n in s.streak {
+        if n == current.number { give_back(mut current) }
+        for i in 0..s.tasks.len() {
+            if s.tasks[i].number != n || n == current.number { continue }
+            let t = s.tasks[i].clone()
+            give_back(mut t)
+            s.tasks[i] = t
+            // Memory is right; the disk catches up with the next change, and until then errs
+            // towards fewer attempts.
+            let _ = try store(mut s, i)
+        }
+    }
+    s.streak = [current.number]
+    // Agents that were already running when it paused fail one after the other: one pause.
+    if s.paused && std.sys.Clock.now() < s.probe_at { return }
+    let wait = backoff(first, s.probes)
+    s.paused = true
+    s.paused_at = swarm.system.now_secs()
+    s.probes += 1
+    s.probe_at = std.sys.Clock.now() + wait * 1_000_000_000
+    if s.probes > MAX_PROBES {
+        s.gave_up = true
+        note(mut s, "giving up: agents still fail within seconds: $error")
+    } else if s.probes == 1 {
+        note(mut s, "paused: $tasks tasks in a row failed within seconds, the last with: $error. Is the command right and the agent logged in? Trying one task in ${wait}s")
+    } else {
+        note(mut s, "still paused: $error. Trying one task in ${wait}s")
+    }
+}
+
+fn give_back(mut t: Task) {
+    if t.unstarted > 0 { t.unstarted -= 1 } else if t.failures > 0 { t.failures -= 1 }
+    if t.state == "failed" { t.state = "queued" }
+    t.not_before = 0
+}
+
+/// An agent did real work: whatever failed before was not the setup.
+fn works(mut s: Swarm) needs { std.sys.Fs, std.sys.Stdio } {
+    s.streak = []
+    s.probes = 0
+    if !s.paused || s.gave_up { return }
+    s.paused = false
+    note(mut s, "")
+    say("agents work again")
+}
+
+/// A pause is over as soon as an agent started since outlives the quick failures.
+fn check_probe(mut s: Swarm) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !s.paused { return }
+    let now = swarm.system.now_secs()
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i]
+        if t.state != "running" { continue }
+        if read_claim(s.dir, t.number, t.attempt)? is .Some(c) && c.pid != 0 && c.at >= s.paused_at && now - c.at > QUICK_SECS {
+            works(mut s)
+            return
+        }
+    }
+}
+
+// ---- Stopping and the loop ----
+
+fn stop_more(mut s: Swarm, level: u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if level <= s.stopping { return }
+    s.stopping = level
+    let running = count(s.tasks, "running")
+    if level == 1 {
+        note(mut s, "stopping: starting nothing new, waiting for $running running agents (Ctrl-C again ends them and saves their work)")
+    } else {
+        // Every attempt looks for this file itself, with or without us.
+        std.sys.Fs.write_atomic(stop_path(s.dir, true), std.bytes.of_str("").view_of())?
+        note(mut s, "stopping: ending $running agents and saving their work")
+    }
+}
+
+fn look_for_stop(mut s: Swarm, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    while std.sys.Signals.try_recv(watcher)? is .Some(sig) {
+        // Losing the terminal is no reason to stop what is meant to run unattended.
+        if sig is .Hup { continue }
+        stop_more(mut s, std.num.min<u64>(s.stopping + 1, 2))?
+    }
+    if s.stopping < 2 && std.sys.Fs.exists(stop_path(s.dir, true))? { stop_more(mut s, 2)? }
+    if s.stopping < 1 && std.sys.Fs.exists(stop_path(s.dir, false))? { stop_more(mut s, 1)? }
+}
+
+// Reaps runners. Never by aborting: what a killed runner leaves in its group is the attempt.
+fn reap(mut kids: std.Vec<Kid>) needs { std.sys.Process } {
+    let i: u64 = 0
+    while i < kids.len() {
+        let status: Result<Option<std.sys.Exit>, std.sys.IoError> = try std.sys.IoChild.try_wait(mut kids[i].child)
+        let over = match status {
+            .Ok(ended) => ended.is_some(),
+            .Err(_) => true,
+        }
+        if !over {
+            i += 1
+            continue
+        }
+        let gone = kids.try_remove(i)
+        match move gone {
+            .Some(kid) => let_go(move kid),
+            .None => {},
+        }
+    }
+}
+
+fn let_go(move kid: Kid) needs { std.sys.Process } {
+    let Kid { child } = move kid
+    let left = std.sys.IoChild.detach(move child)
+    match move left {
+        .Ok(_) => {},
+        .Err(e) => {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        },
+    }
+}
+
+fn step(mut s: Swarm, i: u64, now: i64)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    if s.unsaved.contains(i) { store(mut s, i)? }
+    if s.tasks[i].state == "running" && over(s, s.tasks[i])? { finish(mut s, i)? }
+    if s.tasks[i].state == "closing" && s.tasks[i].not_before <= now { close_again(mut s, i)? }
+}
+
+fn turn(mut s: Swarm, watcher: std.sys.SignalWatcher, mut kids: std.Vec<Kid>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    look_for_stop(mut s, watcher)?
+    reap(mut kids)
+    let now = swarm.system.now_secs()
+    let trouble: Option<std.sys.IoError> = .None
+    for i in 0..s.tasks.len() {
+        // One that cannot be dealt with now must not hold up the others.
+        let went: Result<(), std.sys.IoError> = try step(mut s, i, now)
+        if went is .Err(e) { trouble = .Some(e.clone()) }
+    }
+    if trouble is .Some(e) { fail e.clone() }
+    check_probe(mut s)?
+    start_more(mut s, mut kids)?
+}
+
+fn finished(s: Swarm) -> bool {
+    if count(s.tasks, "running") > 0 { return false }
+    s.stopping > 0 || s.gave_up || count(s.tasks, "queued") + count(s.tasks, "closing") == 0
+}
+
+fn idle(s: Swarm) -> bool needs { std.sys.Fs } {
+    for t in s.tasks {
+        if t.state == "running" && !(over(s, t) ?? false) { return false }
+    }
+    true
+}
+
+fn supervise(mut s: Swarm, watcher: std.sys.SignalWatcher, mut kids: std.Vec<Kid>)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+{
+    let trouble = ""
+    while !finished(s) {
+        // A full disk, say: agents are running, so what cannot be written now is tried again.
+        let went: Result<(), std.sys.IoError> = try turn(mut s, watcher, mut kids)
+        let now = if went is .Err(e) { "${std.sys.io(e.kind, e.path)}" } else { "" }
+        if !now.is_empty() && now != trouble { say("trouble, trying again: $now") }
+        trouble = now
+        // Told to stop, and nothing is left to wait for but the disk: the next run looks at what
+        // the attempts left, just as after a crash.
+        if s.stopping > 0 && !trouble.is_empty() && idle(s) { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: if trouble.is_empty() { TICK_NS } else { TICK_NS * 10 } })
+    }
+}
+
+fn summary(s: Swarm) -> str {
+    let failed = count(s.tasks, "failed")
+    let left = count(s.tasks, "queued") + count(s.tasks, "closing")
+    let out = "${count(s.tasks, "done")} done, $failed failed, $left left"
+    if left > 0 { out.push(". The same command goes on with what is left") }
+    if failed > 0 { out.push(". Add --retry-failed to take up the failed ones again from their saved work") }
+    if failed + left > 0 { out.push(". Details: `gitd swarm status ${s.info.name}`") }
+    out
+}
+
+fn check_same(old: Info, plan: Plan) fails { swarm.Error } {
+    if old.repo != plan.repo {
+        fail swarm.Error.Conflict { msg: "swarm ${old.name} works on ${old.repo}: give this one another --name" }
+    }
+    if !plan.named && !old.file.is_empty() && old.file != plan.file {
+        fail swarm.Error.Conflict {
+            msg: "swarm ${old.name} works through ${old.file}: give this list a --name of its own, or `--name ${old.name}` if it takes that one's place",
+        }
+    }
+}
+
+/// Refuses a repository that is missing or empty. A keeper that does not answer is waited for later.
+fn check_repo(url: str, repo: str) needs { std.sys.Env, std.sys.Process } fails { swarm.Error } {
+    let env: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
+    let asked: Option<swarm.system.Ran> = try swarm.system.run("git", ["ls-remote", "--end-of-options", url.clone(), "HEAD"], env, REMOTE_NS)
+    let .Some(ran) = asked else { return }
+    if ran.err.contains("repository not found") || (ran.err.contains("repository '") && ran.err.contains("not found")) {
+        fail refused("the keeper has no repository $repo, or this machine may not see it")
+    }
+    if ran.code == 0 && ran.out.trim().is_empty() {
+        fail refused("$repo has no commits on its default branch yet; push a first commit to it before starting a swarm")
+    }
+}
+
+/// Works through `list` until nothing is left or it is told to stop. Returns 0 when every task is
+/// done, 1 when some failed, 3 when it gave up on agents that fail at once, 130 when stopped.
+pub fn run(g: swarm.gitd.Gitd, name: str, list: List, plan: Plan) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, swarm.Error }
+{
+    if list.lines.len() > MAX_TASKS { fail refused("more than $MAX_TASKS tasks") }
+    // Agents that start from nothing build on nothing. A keeper that does not answer is waited for later.
+    check_repo(g.url(plan.repo)?, plan.repo)?
+    let dir = swarm_dir(g.root, name)
+    for sub in ["tasks", "attempts", "logs"] { std.sys.Fs.make_dir_all("$dir/$sub")? }
+    let held = std.sys.Fs.lock_path_within("$dir/swarm", std.time.Duration { ns: 0 }) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail swarm.Error.Conflict { msg: "swarm $name is already running; see `gitd swarm status $name`" },
+        _ => ?,
+    }
+    defer std.sys.Fs.Lock.release(move held)
+    if read_info(dir)? is .Some(old) { check_same(old, plan)? }
+    if list.comments + list.duplicates > 0 { say("skipped ${list.comments} comments, ${list.duplicates} duplicates") }
+    let tasks = merge_list(dir, list.lines, std.path.parent(plan.file) ?? "/", plan.retry_failed)?
+    for t in tasks {
+        if t.state == "failed" && t.text.is_empty() { say("failed ${t.number}: ${swarm.words.printable(t.error)}") }
+    }
+    for now in [true, false] {
+        if std.sys.Fs.exists(stop_path(dir, now))? { std.sys.Fs.remove(stop_path(dir, now))? }
+    }
+    let me = std.sys.Process.pid().to_u64()
+    let info = Info {
+        name: name.clone(), repo: plan.repo.clone(), file: plan.file.clone(), pid: me, pid_start: swarm.system.process_start(me), agents: plan.agents,
+    }
+    write_json("$dir/swarm.json", std.json.encode(info))?
+    // The path now: the file may be replaced by an upgrade while we run.
+    let s = Swarm { g: g.clone(), dir, program: std.sys.Process.self_path()?, plan: plan.clone(), info, tasks }
+    for i in 0..s.tasks.len() { store(mut s, i)? }
+    let adopted = count(s.tasks, "running")
+    say("swarm $name: ${count(s.tasks, "queued")} to do, ${count(s.tasks, "done")} done, $adopted already running")
+    let other: u64 = 0
+    for t in s.tasks { if t.listed && t.state == "done" && t.checked != plan.check { other += 1 } }
+    if other > 0 { say("$other of the done tasks passed a different check or none; they are not checked again") }
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let kids: std.Vec<Kid> = std.Vec.new_linear<Kid>()
+    supervise(mut s, watcher, mut kids)
+    std.Vec.drain_with(move kids) { move kid => let_go(move kid) }
+    std.sys.Signals.close(move watcher)?
+    say(summary(s))
+    s.info.pid = 0
+    let _ = try write_json("${s.dir}/swarm.json", std.json.encode(s.info))
+    if s.gave_up { 3 } else if s.stopping > 0 { 130 } else if count(s.tasks, "failed") > 0 { 1 } else { 0 }
+}

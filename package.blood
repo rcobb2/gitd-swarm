@@ -1,0 +1,6 @@
+Package {
+    name: "swarm"
+    version: "0.1.0"
+    entry: "swarm.main"
+    toolchain: "0.0.25"
+}

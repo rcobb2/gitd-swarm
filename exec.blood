@@ -1,0 +1,318 @@
+// One attempt at a task: the command a swarm's worker runs. It holds the agent to its time, keeps
+// its output within bounds, runs the check and writes down how it went. The worker around it saves
+// and closes. It needs no supervisor.
+namespace swarm.tasks
+
+const POLL_NS: u64 = 100_000_000
+const GRACE_NS: u64 = 10_000_000_000
+const DRAIN_NS: u64 = 1_000_000_000
+const MAX_LOG: u64 = 16_777_216
+const KEEP_TAIL: u64 = 262_144
+
+/// How far past `MAX_LOG` the end of a line is looked for, where the log is cut.
+const MAX_LINE: u64 = 1_048_576
+
+// Notes the process that becomes the agent before it does, so that no agent is ever unknown, and
+// none starts once the attempt was given up or its checkout closed.
+const LAUNCH: str = r#""$1" mark "$2" "$$" || exit 126
+shift 2
+exec "$@"
+"#
+
+pub struct Attempt { dir: str, number: u64, attempt: u64, timeout: u64, check: str }
+
+// ---------------------------------------------------------------------------
+// Output
+
+/// Passes on the first `MAX_LOG` bytes and, at the end, the last of what it left out. It cuts
+/// between lines: half a secret would not be recognised, and so not masked, further out.
+struct Log { written: u64 = 0, cut: bool = false, dropped: u64 = 0, tail: std.bytes.Bytes }
+
+fn put(bytes: [u8]) needs { std.sys.Stdio } {
+    // The agent goes on when nobody can take its output any more.
+    let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)
+}
+
+/// The index after the first newline at or after `from`, or 0.
+fn line_end(bytes: [u8], from: u64) -> u64 {
+    for i in from..bytes.len() { if bytes[i] == '\n' { return i + 1 } }
+    0
+}
+
+/// How many of `bytes` still go to the log.
+fn Log.room(mut l: Log, bytes: [u8]) -> u64 {
+    if l.cut { return 0 }
+    if l.written + bytes.len() < MAX_LOG { return bytes.len() }
+    let end = line_end(bytes, if l.written < MAX_LOG { MAX_LOG - l.written - 1 } else { 0 })
+    l.cut = end > 0 || l.written + bytes.len() > MAX_LOG + MAX_LINE
+    if end > 0 { end } else { std.num.min(bytes.len(), MAX_LOG + MAX_LINE - l.written) }
+}
+
+fn Log.add(mut l: Log, bytes: [u8]) needs { std.sys.Stdio } {
+    let room = l.room(bytes)
+    if room > 0 { put(bytes[0..room]) }
+    l.written += room
+    if room == bytes.len() { return }
+    l.dropped += bytes.len() - room
+    l.tail.push_bytes(bytes[room..bytes.len()])
+    if l.tail.len() > KEEP_TAIL * 2 { l.trim(KEEP_TAIL) }
+}
+
+fn Log.trim(mut l: Log, keep: u64) {
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(l.tail.view_of()[l.tail.len() - keep..l.tail.len()])
+    l.tail = move kept
+}
+
+fn Log.finish(mut l: Log) needs { std.sys.Stdio } {
+    if l.tail.len() > KEEP_TAIL { l.trim(KEEP_TAIL) }
+    if l.dropped > l.tail.len() {
+        let from = line_end(l.tail.view_of(), 0)
+        l.trim(if from == 0 { 0 } else { l.tail.len() - from })
+        line("${l.dropped - l.tail.len()} bytes left out here")
+    }
+    if l.tail.len() > 0 { put(l.tail.view_of()) }
+}
+
+fn line(text: str) needs { std.sys.Stdio } { put(std.bytes.of_str("\ngitd-swarm: $text\n").view_of()) }
+
+// ---------------------------------------------------------------------------
+// Running one command
+
+/// `cause` is empty when it ended by itself, else stopped, cut or timeout.
+struct Ended { status: u64, cause: str = "" }
+
+/// "stopped" when the user stopped the swarm. "cut" when this process is told to end, which may be
+/// anyone's doing, the agent's own too, and so must not go on for ever.
+fn asked_to_stop(at: Attempt, watcher: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Signals } fails { std.sys.IoError }
+{
+    let signalled = false
+    while std.sys.Signals.try_recv(watcher)?.is_some() { signalled = true }
+    if std.sys.Fs.exists(stop_path(at.dir, true))? { "stopped" } else if signalled { "cut" } else { "" }
+}
+
+fn read_more(mut child: std.sys.IoChild, mut log: Log, wait_ns: u64) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    let raw = std.bytes.Bytes.new()
+    let n = child.read_stdout_within(mut raw, wait_ns) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return true,
+        _ => ?,
+    }
+    log.add(raw.view_of())
+    n > 0
+}
+
+fn wait_for(at: Attempt, mut child: std.sys.IoChild, watcher: std.sys.SignalWatcher, mut log: Log) -> Ended
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let group = child.pid().to_u64()
+    let began = std.sys.Clock.now()
+    let ended = Ended { status: 0 }
+    let told: u64 = 0
+    let killed = false
+    let open = true
+    loop {
+        let exit = if open {
+            open = read_more(mut child, mut log, POLL_NS)?
+            child.try_wait()?
+        } else {
+            child.wait_within(POLL_NS)?
+        }
+        if exit is .Some(status) {
+            ended.status = swarm.system.exit_code(status)
+            break
+        }
+        let now = std.sys.Clock.now()
+        if told == 0 {
+            ended.cause = asked_to_stop(at, watcher)?
+            if ended.cause.is_empty() && at.timeout > 0 && now - began > at.timeout * 1_000_000_000 { ended.cause = "timeout" }
+            if !ended.cause.is_empty() {
+                let _ = signal_group(group, "TERM")
+                told = now
+            }
+        } else if !killed && now - told > GRACE_NS {
+            let _ = signal_group(group, "KILL")
+            killed = true
+        }
+    }
+    // What it left running goes too: the checkout is about to be closed.
+    if open { let _ = signal_group(group, "TERM") }
+    let until = std.sys.Clock.now() + DRAIN_NS
+    while open && std.sys.Clock.now() < until { open = read_more(mut child, mut log, POLL_NS)? }
+    ended
+}
+
+/// Runs `argv` in the checkout with no stdin and in its own process group, all of which is gone
+/// when this returns. `kind` names the file that says which process it is.
+fn run_one(at: Attempt, kind: str, argv: Vec<str>, env: Vec<str>, watcher: std.sys.SignalWatcher) -> Ended
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command("sh")
+    for a in ["-c", LAUNCH, "swarm-$kind", std.sys.Process.self_path()?, attempt_path(at.dir, at.number, at.attempt, kind)] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in argv { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(swarm.system.environment(env))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true,
+    })?
+    let log = Log { tail: std.bytes.Bytes.new() }
+    let ended = try wait_for(at, mut child, watcher, mut log)
+    std.sys.IoChild.abort(move child)
+    log.finish()
+    ended?
+}
+
+// ---------------------------------------------------------------------------
+// The attempt
+
+fn with_task(argv: Vec<str>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in argv { out.push(if a == "{task}" { text.clone() } else { a.clone() }) }
+    out
+}
+
+fn describe(status: u64) -> str {
+    if status > 128 && status < 160 { "killed by signal ${status - 128}" } else { "exit status $status" }
+}
+
+fn commits_since(base: str) -> u64 needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["rev-list", "--count", "HEAD"]
+    if !base.is_empty() { args.push("^$base") }
+    std.num.parse_u64(swarm.system.git(args)? ?? "") ?? 0
+}
+
+/// What the branch does not have yet, as `git status` words it. Empty when all of it is committed.
+fn uncommitted() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    swarm.system.git(["status", "--porcelain", "--untracked-files=normal"])? ?? "git status failed"
+}
+
+// Only the branch gets reviewed and landed, so work that is not on it is not done, however good the
+// checkout looks to a check.
+fn left_out(changes: str) -> Outcome {
+    let lines = changes.lines()
+    let shown = std.text.join(lines[0..std.num.min(lines.len(), 20)].to_vec(), "\n")
+    let more = if lines.len() > 20 { "\nand ${lines.len() - 20} more" } else { "" }
+    Outcome {
+        ended: "uncommitted", status: 1,
+        error: "the agent finished but left changes uncommitted. Commit what belongs to the task; delete or ignore the rest:\n$shown$more",
+    }
+}
+
+fn head() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    swarm.system.git(["rev-parse", "-q", "--verify", "HEAD"])? ?? ""
+}
+
+// A result is about a commit, so it is recorded only when the check saw exactly that commit.
+fn record(g: swarm.gitd.Gitd, rec: swarm.gitd.Worker, at: Attempt, head: str, passed: bool)
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let made: Result<(), swarm.Error> = try {
+        try { g.record(rec.repo, head, passed, at.check)? } catch {
+            std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+            e => fail e,
+        }
+    }
+    if made is .Err(e) { line("the check's result was not recorded: ${e.message()}") }
+}
+
+fn check(g: swarm.gitd.Gitd, rec: swarm.gitd.Worker, at: Attempt, env: Vec<str>, watcher: std.sys.SignalWatcher) -> Outcome
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let at_start = head()?
+    line("check: ${at.check}")
+    let ended = run_one(at, "check", ["sh", "-c", at.check.clone()], env, watcher)?
+    if ended.cause == "cut" { return cut_off(ended.status) }
+    if ended.cause == "stopped" { return Outcome { ended: "stopped", error: "stopped during the check", status: ended.status } }
+    let passed = ended.status == 0 && ended.cause.is_empty()
+    if !at_start.is_empty() && head()? == at_start {
+        record(g, rec, at, at_start, passed)
+    } else {
+        line("the check's result was not recorded: the check made commits of its own")
+    }
+    if passed { return Outcome { ended: "ok" } }
+    let how = if ended.cause == "timeout" { "timed out after ${at.timeout}s" } else { describe(ended.status) }
+    Outcome { ended: "check", error: "the check failed ($how): ${at.check}", status: ended.status }
+}
+
+fn work(g: swarm.gitd.Gitd, rec: swarm.gitd.Worker, at: Attempt, argv: Vec<str>, watcher: std.sys.SignalWatcher) -> Outcome
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, swarm.Error }
+{
+    let t = read_task(task_path(at.dir, at.number))?
+    let cause = asked_to_stop(at, watcher)?
+    if cause == "cut" { return cut_off(0) }
+    if cause == "stopped" { return Outcome { ended: "stopped", error: "stopped before the agent started" } }
+    let last = if t.detail.is_empty() { t.error.clone() } else { "${t.error}\n\n${t.detail}" }
+    let env: Vec<str> = ["GITD_TASK=${t.text}", "GITD_ATTEMPT=${at.attempt}", "GITD_LAST_ERROR=$last"]
+    line("attempt ${at.attempt} of task ${at.number}")
+    let ended = run_one(at, "agent", with_task(argv, t.text), env, watcher)?
+    let out = if ended.cause == "cut" {
+        cut_off(ended.status)
+    } else if ended.cause == "stopped" {
+        Outcome { ended: "stopped", error: "stopped before it was finished", status: ended.status }
+    } else if ended.cause == "timeout" {
+        Outcome { ended: "timeout", error: "timed out after ${at.timeout}s", status: ended.status }
+    } else if ended.status != 0 {
+        Outcome { ended: "exit", error: describe(ended.status), status: ended.status }
+    } else {
+        let changes = uncommitted()?
+        if !changes.is_empty() { left_out(changes) }
+        else if at.check.is_empty() { Outcome { ended: "ok" } }
+        else { check(g, rec, at, env, watcher)? }
+    }
+    out.commits = commits_since(if t.base.is_empty() { rec.base_oid } else { t.base })?
+    out
+}
+
+fn cut_off(status: u64) -> Outcome {
+    Outcome { ended: "cut", error: "the attempt was cut off: a signal ended it", status }
+}
+
+/// Runs the attempt in the current worker's checkout and returns the status to exit with.
+pub fn exec(g: swarm.gitd.Gitd, worker: str, at: Attempt, argv: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, swarm.Error }
+{
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    let done: Result<Outcome, swarm.Error> = try {
+        try { claimed(g, worker, at, argv, watcher)? } catch {
+            std.sys.IoError { kind, path } => fail refused("${std.sys.io(kind, path)}"),
+            e => fail e,
+        }
+    }
+    std.sys.Signals.close(move watcher)?
+    let out = done?
+    if out.ended == "ok" { 0 } else if out.status > 0 { std.num.min<u64>(out.status, 255).to_u8() } else { 1 }
+}
+
+fn claimed(g: swarm.gitd.Gitd, worker: str, at: Attempt, argv: Vec<str>, watcher: std.sys.SignalWatcher) -> Outcome
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, swarm.Error }
+{
+    let .Some(rec) = g.find(worker)? else { fail swarm.Error.NotFound { msg: "no worker $worker" } }
+    let me = std.sys.Process.pid().to_u64()
+    let began = swarm.system.now_secs()
+    let mine = Claim {
+        pid: me, start: swarm.system.process_start(me), worker: rec.id.clone(), branch: rec.branch.clone(),
+        base: rec.base_oid.clone(), at: began,
+    }
+    if !claim(at.dir, at.number, at.attempt, mine)? { fail refused("this attempt was given up before it began") }
+    let out = try { work(g, rec, at, argv, watcher)? } catch {
+        std.sys.IoError { kind, path } => Outcome { ended: "exit", error: "${std.sys.io(kind, path)}", status: 1 },
+        e => Outcome { ended: "exit", error: e.message(), status: 1 },
+    }
+    out.seconds = swarm.system.now_secs() - began
+    let path = attempt_path(at.dir, at.number, at.attempt, "outcome")
+    // On a full disk this is worth waiting for: without it the attempt counts as cut off.
+    for _ in 0..30 {
+        let wrote = try write_json(path, std.json.encode(out))
+        if wrote.is_ok() { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+    }
+    out
+}

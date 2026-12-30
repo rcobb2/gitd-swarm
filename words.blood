@@ -1,0 +1,99 @@
+// Command lines and text.
+namespace swarm.words
+
+pub struct Words {
+    args: Vec<str> = [],
+    values: Map<str, str> = Map.new(),
+    switches: Set<str> = Set.new(),
+    secrets: Vec<str> = [],
+    /// What followed `--`.
+    run: Vec<str> = [],
+}
+
+pub struct Spec { values: Vec<str> = [], switches: Vec<str> = [] }
+
+pub fn Words.value(w: Words, flag: str) -> str { w.values.lookup(flag) ?? "" }
+pub fn Words.has(w: Words, flag: str) -> bool { w.switches.contains(flag) }
+
+/// `.None` for a flag the command does not take, or one missing its value. `--secret` collects.
+pub fn parse(words: Vec<str>, spec: Spec) -> Option<Words> {
+    let out = Words {}
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i].clone()
+        if w == "--" {
+            for j in i + 1..words.len() { out.run.push(words[j].clone()) }
+            if out.run.is_empty() { return .None }
+            break
+        }
+        if spec.switches.contains(w) {
+            let _ = out.switches.insert(w.clone())
+        } else if spec.values.contains(w) {
+            if i + 1 >= words.len() { return .None }
+            i += 1
+            if w == "--secret" {
+                out.secrets.push(words[i].clone())
+            } else {
+                out.values.insert(w.clone(), words[i].clone())
+            }
+        } else if w.starts_with("-") {
+            return .None
+        } else {
+            out.args.push(w.clone())
+        }
+        i += 1
+    }
+    .Some(out)
+}
+
+pub fn absolute(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.starts_with("/") { path.clone() } else { "${std.sys.Fs.resolve(".")?}/$path" }
+}
+
+/// Text from elsewhere (tasks, errors, file names) with terminal control characters removed.
+pub fn printable(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let control = (c < 32u8 && c != 10u8 && c != 9u8) || c == 127u8
+        // U+0080..U+009F (C1 controls) are encoded as C2 80..C2 9F.
+        let c1 = c == 194u8 && i + 1 < text.len() && text.byte(i + 1) < 160u8
+        let after_c1 = i > 0 && text.byte(i - 1) == 194u8 && c < 160u8
+        if control || c1 || after_c1 { continue }
+        out.push_bytes([c])
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { text.clone() } else { text[0..text.floor_char_boundary(max)].clone() }
+}
+
+/// Lowercase letters, digits and single dashes.
+pub fn slug(text: str, max: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    for i in 0..text.len() {
+        if out.len() >= max { break }
+        let c = text.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        let keep = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+        if keep {
+            if dash && !out.is_empty() { out.push_byte('-') }
+            out.push_byte(lower)
+        }
+        dash = !keep
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Whether `s` can be the name of a directory next to others.
+pub fn safe_segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 || s.starts_with(".") || s.contains("..") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}

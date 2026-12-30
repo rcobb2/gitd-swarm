@@ -1,0 +1,350 @@
+// Parses the words, and shows what the files of a swarm say.
+namespace swarm.cli
+
+const USAGE: str = """
+usage: gitd swarm run <repo> <tasks-file> --agents N [options] -- cmd args...
+       gitd swarm status [NAME] [--all | --json]
+       gitd swarm log NAME TASK [--attempt A]
+       gitd swarm stop NAME [--now]
+       gitd swarm skill                      a guide for the agents
+
+Keeps N agents working through a list, one task per line (`# ` starts a comment, `@file.md` takes
+the text from a file next to the list). Each runs `cmd` in a worker of its own, with the task in
+$$GITD_TASK and in place of an argument `{task}`. Running the same list again goes on with it.
+
+  --name NAME       default: from the repository and the file name
+  --retries N       tries after a failure, which resume the saved work (default 1)
+  --retry-failed    take up again what failed in an earlier run
+  --timeout 2h      for one attempt; 0 for none (default 2h)
+  --check 'CMD'     run in the checkout; the task is done only if it passes
+  --wait 30s        before the first retry, doubling after that
+  --min-free 2G     start nothing new with less disk space than this
+  --secret NAME     hand the agent a secret, masked in its log (repeatable)
+
+Ctrl-C lets running agents finish; a second one ends them and saves their work. `stop` does the
+same from elsewhere. Nothing is merged or published: `status --all` lists the branches to review.
+"""
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE.trim())
+    2
+}
+
+fn refused(msg: str) -> swarm.Error { swarm.Error.Refused { msg: msg.clone() } }
+
+fn scaled(text: str, units: Vec<(str, u64)>) -> Option<u64> {
+    let digits = text.clone()
+    let scale: u64 = 1
+    for u in units {
+        if text.ends_with(u.0) {
+            digits = text[0..text.len() - u.0.len()].clone()
+            scale = u.1
+            break
+        }
+    }
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    let .Some(value) = n else { return .None }
+    if value > 1_000_000_000 { .None } else { .Some(value * scale) }
+}
+
+/// `90`, `90s`, `15m` or `2h`, in seconds.
+pub fn duration(text: str) -> Option<u64> {
+    let n = scaled(text, [("s", 1), ("m", 60), ("h", 3600)])
+    if n is .Some(secs) && secs > 31_536_000 { .None } else { n }
+}
+
+/// `500M` or `2G`, in bytes; plain digits are bytes.
+pub fn size(text: str) -> Option<u64> { scaled(text, [("K", 1024), ("M", 1_048_576), ("G", 1_073_741_824)]) }
+
+fn number(text: str, fallback: u64, read: fn(str) -> Option<u64>) -> Option<u64> {
+    if text.is_empty() { .Some(fallback) } else { read(text) }
+}
+
+fn digits(text: str) -> Option<u64> { scaled(text, []) }
+
+fn swarm_name(given: str, repo: str, file: str) -> str fails { swarm.Error } {
+    let parts = file.split("/")
+    let stem = parts[parts.len() - 1].split(".")[0].clone()
+    let name = if given.is_empty() { swarm.words.slug("$repo-$stem", 60) } else { given.clone() }
+    if !swarm.words.safe_segment(name) { fail refused("invalid swarm name") }
+    name
+}
+
+fn existing(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, swarm.Error } {
+    if !swarm.words.safe_segment(name) { fail refused("invalid swarm name") }
+    let dir = swarm.tasks.swarm_dir(swarm.words.absolute(root)?, name)
+    if !std.sys.Fs.exists("$dir/swarm.json")? { fail swarm.Error.NotFound { msg: "no swarm $name on this machine" } }
+    dir
+}
+
+fn run(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, swarm.Error }
+{
+    let spec = swarm.words.Spec {
+        values: ["--agents", "--name", "--retries", "--timeout", "--check", "--wait", "--min-free", "--secret"],
+        switches: ["--retry-failed"],
+    }
+    let .Some(w) = swarm.words.parse(words, spec) else { return usage() }
+    if w.args.len() != 2 || w.run.is_empty() { return usage() }
+    let .Some(agents) = digits(w.value("--agents")) else { return usage() }
+    let .Some(retries) = number(w.value("--retries"), 1, digits) else { return usage() }
+    let .Some(timeout) = number(w.value("--timeout"), 7200, duration) else { return usage() }
+    let .Some(wait) = number(w.value("--wait"), 30, duration) else { return usage() }
+    let .Some(min_free) = number(w.value("--min-free"), 2_147_483_648, size) else { return usage() }
+    if agents == 0 || agents > 1000 { fail refused("--agents must be 1 to 1000") }
+    for a in w.run {
+        if a != "{task}" && a.contains("{task}") {
+            fail refused("`{task}` must be an argument of its own: text put inside `$a` could change what it means. A script can use \"$$GITD_TASK\"")
+        }
+    }
+    let repo = if w.args[0].ends_with(".git") { w.args[0][0..w.args[0].len() - 4].clone() } else { w.args[0].clone() }
+    let g = swarm.gitd.here(root)?
+    let file = swarm.words.absolute(w.args[1])?
+    let list = swarm.tasks.parse_list(std.sys.decode_utf8_lossy(std.sys.Fs.read(file)?))
+    if list.lines.is_empty() { fail refused("no tasks in ${w.args[1]}") }
+    swarm.tasks.run(g, swarm_name(w.value("--name"), repo, file)?, list, swarm.tasks.Plan {
+        repo, argv: w.run.clone(), agents, retries, timeout, check: w.value("--check"), wait, min_free,
+        secrets: w.secrets.clone(), retry_failed: w.has("--retry-failed"), file, named: !w.value("--name").is_empty(),
+    })?
+}
+
+// ---------------------------------------------------------------------------
+// Status
+
+@derive(std.Json)
+struct Row {
+    task: u64, title: str, state: str, attempt: u64, worker: str, branch: str, commits: u64,
+    error: str, log: str, keeper: str, resume: str, dir: str, listed: bool,
+}
+
+@derive(std.Json)
+struct Report { name: str, repo: str, running: bool, note: str, tasks: Vec<Row> }
+
+fn row(g: swarm.gitd.Gitd, here: Vec<swarm.gitd.Worker>, dir: str, repo: str, t: swarm.tasks.Task, supervised: bool) -> Row
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError }
+{
+    let worker = t.worker.clone()
+    let branch = t.branch.clone()
+    let state = t.state.clone()
+    if t.state == "running" {
+        let alive = swarm.tasks.same(t.runner, t.runner_start)
+        // The task's own record names the last finished attempt; the running one is in its claim.
+        if swarm.tasks.read_claim(dir, t.number, t.attempt)? is .Some(c) && !c.worker.is_empty() {
+            worker = c.worker.clone()
+            branch = c.branch.clone()
+            alive = alive || swarm.tasks.same(c.pid, c.start)
+        }
+        if !alive && !supervised { state = "interrupted" }
+    }
+    // Still here because closing it was refused: what stands in the way is not on the keeper.
+    let kept = state == "failed" && (for w in here { if w.id == worker { break true } } else { false })
+    let resume = if kept {
+        "gitd worker run $worker -- ..."
+    } else if state == "failed" && !worker.is_empty() {
+        "gitd worker resume $repo $worker"
+    } else {
+        ""
+    }
+    Row {
+        task: t.number, title: swarm.tasks.title(t), state, attempt: t.attempt, worker, branch, commits: t.commits,
+        error: if t.start_error.is_empty() { t.error.clone() } else { t.start_error.clone() }, log: if t.attempt == 0 { "" } else { swarm.tasks.log_path(dir, t.number, t.attempt) },
+        keeper: t.keeper.clone(), resume, dir: if kept { g.dir(t.worker) } else { "" }, listed: t.listed,
+    }
+}
+
+fn report(g: swarm.gitd.Gitd, here: Vec<swarm.gitd.Worker>, dir: str) -> Report
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, swarm.Error }
+{
+    let .Some(info) = swarm.tasks.read_info(dir)? else { fail swarm.Error.Corrupt { msg: "unreadable $dir/swarm.json" } }
+    let running = swarm.tasks.same(info.pid, info.pid_start)
+    let rows: Vec<Row> = []
+    for t in swarm.tasks.read_tasks(dir)? { rows.push(row(g, here, dir, info.repo, t, running)?) }
+    Report { name: info.name.clone(), repo: info.repo.clone(), running, note: info.note.clone(), tasks: rows }
+}
+
+fn summary(r: Report) -> str {
+    let out = "${r.name} (${r.repo}), ${if r.running { "running" } else { "not running" }}:"
+    for state in ["running", "interrupted", "queued", "closing", "failed", "done"] {
+        let n: u64 = 0
+        for t in r.tasks { if t.state == state && (t.listed || state == "running") { n += 1 } }
+        if n > 0 { out.push(" $n $state") }
+    }
+    out.push("\n")
+    out
+}
+
+/// Without `all`, only what is running or needs a look: a list may be thousands long.
+fn render(r: Report, all: bool) -> str {
+    let out = summary(r)
+    if !r.note.is_empty() { out.push("${swarm.words.printable(r.note)}\n") }
+    let quiet: u64 = 0
+    for t in r.tasks {
+        if !all && (t.state == "done" || t.state == "queued") {
+            quiet += 1
+            continue
+        }
+        let gone = if t.listed || t.state == "done" { "" } else { " (no longer in the list)" }
+        out.push("\n${t.task}  ${t.state}$gone  ${t.title}\n")
+        if t.attempt == 0 {
+            if !t.error.is_empty() { out.push("    last   ${swarm.words.printable(t.error)}\n") }
+            continue
+        }
+        let made = if t.state != "done" {
+            ""
+        } else if t.commits == 0 {
+            "  no commits"
+        } else {
+            "  ${t.commits} commit${if t.commits == 1 { "" } else { "s" }}"
+        }
+        if !t.branch.is_empty() { out.push("    branch ${t.branch}$made\n") }
+        out.push("    log    ${t.log}\n")
+        if !t.error.is_empty() { out.push("    last   attempt ${t.attempt}: ${swarm.words.printable(t.error)}\n") }
+        if t.state == "done" && t.keeper.contains("snapshot") { out.push("    note   ${swarm.words.printable(t.keeper)}\n") }
+        if !t.resume.is_empty() { out.push("    take up with: ${t.resume}\n") }
+        if !t.dir.is_empty() {
+            out.push("    what kept it from closing is not on the keeper yet, only in ${t.dir}\n")
+            out.push("    once that is put right: gitd worker close ${t.worker}\n")
+        }
+    }
+    if quiet > 0 { out.push("\n$quiet done or queued tasks are not shown; --all lists them with their branches\n") }
+    let held = for t in r.tasks { if t.state == "interrupted" || t.state == "running" { break true } } else { false }
+    if held && !r.running { out.push("\nIts supervisor is gone; the same `gitd swarm run` command goes on from here.\n") }
+    out
+}
+
+fn status(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, swarm.Error }
+{
+    let .Some(w) = swarm.words.parse(words, swarm.words.Spec { switches: ["--all", "--json"] }) else { return usage() }
+    if w.args.len() > 1 || !w.run.is_empty() { return usage() }
+    let g = swarm.gitd.here(root)?
+    // Without gitd the rest is still worth showing.
+    let found: Option<Vec<swarm.gitd.Worker>> = try g.workers()
+    let here = found ?? []
+    if w.args.len() == 1 {
+        let r = report(g, here, existing(root, w.args[0])?)?
+        std.sys.Stdio.write_out(if w.has("--json") { "${std.json.encode(r)}\n" } else { render(r, w.has("--all")) })?
+        return 0
+    }
+    let top = "${swarm.words.absolute(root)?}/swarm"
+    let all: Vec<Report> = []
+    if std.sys.Fs.exists(top)? {
+        for e in std.sys.Fs.list(top)? {
+            if std.sys.Fs.exists("$top/${e.name}/swarm.json")? { all.push(report(g, here, "$top/${e.name}")?) }
+        }
+    }
+    if w.has("--json") {
+        std.sys.Stdio.write_out("${std.json.encode(all)}\n")?
+    } else if all.len() == 1 {
+        std.sys.Stdio.write_out(render(all[0], w.has("--all")))?
+    } else {
+        for r in all { std.sys.Stdio.write_out(summary(r))? }
+        if all.is_empty() { std.sys.Stdio.write_out("no swarms\n")? }
+    }
+    0
+}
+
+fn log(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, swarm.Error }
+{
+    let .Some(w) = swarm.words.parse(words, swarm.words.Spec { values: ["--attempt"] }) else { return usage() }
+    if w.args.len() != 2 || !w.run.is_empty() { return usage() }
+    let .Some(n) = digits(w.args[1]) else { return usage() }
+    let dir = existing(root, w.args[0])?
+    if !std.sys.Fs.exists(swarm.tasks.task_path(dir, n))? { fail swarm.Error.NotFound { msg: "no task $n in ${w.args[0]}" } }
+    let last = swarm.tasks.read_task(swarm.tasks.task_path(dir, n))?.attempt
+    let .Some(attempt) = number(w.value("--attempt"), last, digits) else { return usage() }
+    let path = swarm.tasks.log_path(dir, n, attempt)
+    if !std.sys.Fs.exists(path)? { fail swarm.Error.NotFound { msg: "task $n has no log for attempt $attempt" } }
+    std.sys.Stdio.write_out(std.sys.Fs.read(path)?)?
+    0
+}
+
+fn stop(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, swarm.Error }
+{
+    let .Some(w) = swarm.words.parse(words, swarm.words.Spec { switches: ["--now"] }) else { return usage() }
+    if w.args.len() != 1 || !w.run.is_empty() { return usage() }
+    let dir = existing(root, w.args[0])?
+    let r = report(swarm.gitd.here(root)?, [], dir)?
+    let agents: u64 = 0
+    for t in r.tasks { if t.state == "running" { agents += 1 } }
+    if !r.running && (agents == 0 || !w.has("--now")) {
+        let left = if agents == 0 { "" } else { "; its $agents running agents will finish (--now ends them)" }
+        std.sys.Stdio.write_out("swarm ${r.name} has no supervisor running$left\n")?
+        return 0
+    }
+    // Running attempts look for this file themselves, so it works without a supervisor too.
+    std.sys.Fs.write_atomic(swarm.tasks.stop_path(dir, w.has("--now")), std.bytes.of_str("").view_of())?
+    std.sys.Stdio.write_out(if w.has("--now") {
+        "ending $agents agents; their work is saved\n"
+    } else {
+        "starting nothing new; $agents running agents will finish\n"
+    })?
+    0
+}
+
+// ---------------------------------------------------------------------------
+// What the supervisor starts
+
+fn exec(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.sys.IoError, swarm.Error }
+{
+    let .Some(w) = swarm.words.parse(words, swarm.words.Spec { values: ["--timeout", "--check"] }) else { return 2 }
+    let .Some(worker) = std.sys.Env.var("GITD_WORKER") else { return 2 }
+    if w.args.len() != 3 || w.run.is_empty() { return 2 }
+    swarm.tasks.exec(swarm.gitd.here(root)?, worker, swarm.tasks.Attempt {
+        dir: existing(root, w.args[0])?, number: digits(w.args[1]) ?? 0, attempt: digits(w.args[2]) ?? 0,
+        timeout: digits(w.value("--timeout")) ?? 0, check: w.value("--check"),
+    }, w.run)?
+}
+
+// Run by the shell that is about to become an agent or a check; it does not when this fails.
+fn mark(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, swarm.Error }
+{
+    if words.len() != 2 { return 2 }
+    let .Some(pid) = digits(words[1]) else { return 2 }
+    // First the file that settles who came first: one that lost has no business in the worker's
+    // record. Then the worker, which must be there still and does not close from here on.
+    if !swarm.tasks.mark(words[0], pid)? { return 1 }
+    swarm.gitd.here(root)?.hold(std.sys.Env.var("GITD_WORKER") ?? "", pid)?
+    0
+}
+
+pub fn command(root: str, words: Vec<str>) -> u8
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+{
+    if words.is_empty() { return usage() }
+    let rest = words.slice(1, words.len())
+    try {
+        match words[0] {
+            "run" => run(root, rest)?,
+            "status" => status(root, rest)?,
+            "log" => log(root, rest)?,
+            "stop" => stop(root, rest)?,
+            "exec" => exec(root, rest)?,
+            "mark" => mark(root, rest)?,
+            "skill" => {
+                std.sys.Stdio.write_out(swarm.skill.TEXT)?
+                0
+            },
+            "help" => {
+                std.sys.Stdio.eprintln(USAGE.trim())
+                0
+            },
+            _ => usage(),
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("gitd-swarm: ${std.sys.io(kind, path)}")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("gitd-swarm: ${swarm.words.printable(e.message())}")
+            1
+        },
+    }
+}

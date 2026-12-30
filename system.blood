@@ -1,0 +1,75 @@
+// Processes, the clock and git.
+namespace swarm.system
+
+const GIT_LIMIT_NS: u64 = 600_000_000_000
+
+// They would point git somewhere other than the checkout it runs in.
+const SCRUBBED: [str; 7] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX",
+]
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code { code } => code.to_u64(),
+        .Signal { number } => 128 + number.to_u64(),
+        .Unknown => 255,
+    }
+}
+
+/// Our environment as `KEY=VALUE`, with each entry of `extra` replacing what was inherited.
+pub fn environment(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let dropped: Set<str> = Set.new()
+    for name in SCRUBBED { let _ = dropped.insert(name.clone()) }
+    for e in extra { let _ = dropped.insert(key_of(e)) }
+    let out: Vec<str> = []
+    for raw in move std.os.environ_bytes() {
+        let entry = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move raw))
+        if !dropped.contains(key_of(entry)) { out.push(entry) }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+fn key_of(entry: str) -> str {
+    let parts = entry.split("=")
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+pub struct Ran { code: u64, out: str, err: str }
+
+pub fn run(program: str, args: Vec<str>, env: Vec<str>, limit_ns: u64) -> Ran needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(environment(env))
+    cmd.timeout_ns = limit_ns
+    let done = std.sys.run_bytes(cmd, 0)?
+    let code = exit_code(done.status)
+    Ran { code, out: std.sys.decode_utf8_lossy(done.stdout), err: std.sys.decode_utf8_lossy(done.stderr) }
+}
+
+/// What git prints when run here; `.None` when it says no.
+pub fn git(args: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = ["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"]
+    for a in args { words.push(a.clone()) }
+    let done = run("git", words, ["GIT_TERMINAL_PROMPT=0", "LC_ALL=C"], GIT_LIMIT_NS)?
+    // 128 itself is git's own "fatal"; above it are signals.
+    if done.code > 128 { fail std.sys.io(std.sys.IoKind.Other { code: 4 }, "git ${args[0]} was killed") }
+    if done.code == 0 { .Some(done.out.trim()) } else { .None }
+}
+
+/// When the process started, which with its id names it even after the id is reused. 0 when there
+/// is no such live process, or it cannot be told.
+pub fn process_start(pid: u64) -> u64 needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read("/proc/$pid/stat")
+    let .Ok(bytes) = move read else { return 0 }
+    let text = std.sys.decode_utf8_lossy(bytes)
+    // The command's name comes second, in parentheses, and may hold spaces and parentheses itself.
+    let after: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == ')' { after = i + 2 } }
+    if after == 0 || after >= text.len() { return 0 }
+    let fields = text[after..text.len()].trim().split(" ")
+    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" { return 0 }
+    std.num.parse_u64(fields[19]) ?? 0
+}
